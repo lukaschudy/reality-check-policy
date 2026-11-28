@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "runtime": "rc-policy-v13",
+  "entrypoint": "policy.server:PolicyServer",
+  "weights_dir": "/weights",
+  "control_hz": 20,
+  "action_dim": 7,
+  "cameras": ["wrist", "left", "right"],
+  "uses_goal_image": true,
+  "notes": "Update entrypoint/schema keys to match the official starter repo manifest.json at kickoff."
+}
