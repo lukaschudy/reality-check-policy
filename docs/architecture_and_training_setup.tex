@@ -1,0 +1,260 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds}
+
+\definecolor{accent}{HTML}{0F4C81}
+\definecolor{slate}{HTML}{334155}
+\definecolor{softbg}{HTML}{F8FAFC}
+\definecolor{warn}{HTML}{B45309}
+\definecolor{ok}{HTML}{047857}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  urlcolor=accent,
+  pdftitle={Reality Check Hackathon: Generalizing Fastener-Manipulation Policy Architecture and Training Setup},
+  pdfauthor={Reality Check Team}
+}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{softbg},
+  frame=single,
+  rulecolor=\color{slate!30},
+  breaklines=true,
+  columns=fullflexible
+}
+
+\setlist[itemize]{nosep,leftmargin=1.4em}
+\setlist[enumerate]{nosep,leftmargin=1.6em}
+
+\title{\textbf{\color{accent}Reality Check Robotics Hackathon}\\[4pt]
+\large Goal-Conditioned Visuomotor Policy Architecture, Sim-to-Real Data Engine,\\
+and Modal Live-Split Training Setup (UR12e + Robotiq 2F-140)}
+\author{London, 28--29 Nov 2026 \quad$\cdot$\quad Submission Cutoff: Sun 12:30 GMT \quad$\cdot$\quad Real-Arm Final: Sun 15:00 GMT}
+\date{Revision 2.0 --- Live Platform Spec \& Deep Architecture}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We design an end-to-end training, synthetic data, and offline inference stack for the \textbf{Reality Check} fastener manipulation benchmark: a 6-DOF \textbf{Universal Robots UR12e} with a \textbf{Robotiq 2F-140} parallel gripper operating at $20\text{ Hz}$ across 6 fastener-seating tasks (2 public, 4 hidden; 75\% total score weight on hidden tasks) under 6 randomized domain axes, followed by a top-3 real-arm final on \textbf{Dell NVIDIA GB10} with 3D-printed parts. Our design directly attacks the competition's 60-point completion cliff via five coupled mechanisms: (1) \textbf{Dual-Path Goal-Image Conditioning} (end-to-end 4th camera view + optional offline visual-diff/VLM subgoal supervisor), (2) \textbf{Anti-Forgetting $\pi_{0.5}$ Flow-Matching Fine-Tuning} with Training-Time Real-Time Chunking (RTC), frozen vision encoder, VLM LoRA, $q_{01}/q_{99}$ quantile normalization, and contact-phase loss upweighting, (3) \textbf{Causal-Confusion Immunity} via proprioception dropout, episode-consistent camera homography jitter, and latency injection, (4) a \textbf{Project Sim Fastener + 25--30\% Recovery + BFL FLUX Frame-0 Visual S2R Data Factory}, and (5) \textbf{Modal Live-Split Training \& Parallel 24-Rollout Evaluation} with OOD overfitting early-stopping and a strict 60-minute submission cooldown gate.
+\end{abstract}
+
+\tableofcontents
+\vspace{0.5em}
+\hrule
+\vspace{1em}
+
+% ==============================================================================
+\section{Exact Competition Contract \& Mathematical Objective}
+% ==============================================================================
+
+\subsection{Embodiment, Observation Space, and Action Space}
+At every control step $t$ ($f_c = 20\text{ Hz}$, $\Delta t = 50\text{ ms}$), the offline evaluation harness invokes \texttt{/act} on pinned container image \texttt{rc-policy-v13} with:
+\begin{equation}
+  o_t = \Big(\ell,\; I_{\text{goal}},\; I^{\text{wrist}}_t,\; I^{\text{left}}_t,\; I^{\text{right}}_t,\; q_t\Big), \qquad
+  a_t \in \mathbb{R}^7,
+\end{equation}
+where $\ell$ is a plain-language instruction (provided on \emph{both} public and hidden tasks), $I_{\text{goal}} \in \{0,\dots,255\}^{H \times W \times 3}$ is a ground-truth RGB photograph of the finished workspace, $I^{\text{wrist}}_t, I^{\text{left}}_t, I^{\text{right}}_t$ are live RGB streams, and $q_t \in \mathbb{R}^7$ is the 6-joint UR12e state plus Robotiq 2F-140 gripper position.
+
+\subsection{Run Rules V7 Scoring Cliff \& Implication for Policy Design}
+Each submission is evaluated over $N_{\text{pub}}=2$ public tasks and $N_{\text{hid}}=4$ hidden tasks, with $R=4$ repetitions of $T_{\max}=60\text{ s}$ each ($24$ total episodes). For a repetition with completion flag $c \in \{0,1\}$, seating precision $p \in [0,1]$, finish time $\tau \in (0, 60]\text{ s}$, and partial progress $r \in [0,1)$:
+\begin{equation}
+  S_{\text{rep}} =
+  \begin{cases}
+    70 + p \cdot \Big(5 + 10 \log_2\!\left(\dfrac{60}{\tau}\right)\Big), & c = 1 \text{ (finished)}, \\[8pt]
+    < 15 \cdot r, & c = 0 \text{ (unfinished)}.
+  \end{cases}
+\end{equation}
+The leaderboard score weights hidden tasks $1.5\times$ higher than public tasks:
+\begin{equation}
+  S_{\text{total}} = \frac{\sum_{i=1}^{2} \bar{S}_{\text{pub},i} + 1.5 \sum_{j=1}^{4} \bar{S}_{\text{hid},j}}{8}
+  \;=\; \frac{1}{4}\bar{S}_{\text{pub}} + \frac{3}{4}\bar{S}_{\text{hid}}.
+\end{equation}
+
+\paragraph{Key Strategic Consequence (The 6:1 Reliability-over-Speed Ratio).}
+Finishing slowly at $\tau=60\text{ s}$ with $p=1$ yields $75$ points; failing to seat the final fastener yields $<15$ points ($\ge 60$-point cliff). Halving cycle time from $60\text{ s} \to 30\text{ s}$ adds only $+10$ points. Therefore, \textbf{every architectural choice prioritizes completion reliability, sub-centimeter seating precision, and re-grasp recovery on unseen hidden tasks over raw speed.}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\textbf{Constraint} & \textbf{Sim Eval (Modal)} & \textbf{Real Final (Sunday 15:00)} \\
+\midrule
+Hardware & NVIDIA RTX PRO 6000 (96 GB, 1,792 GB/s) & Dell GB10 (128 GB unified, \textbf{273 GB/s}, ARM64 \texttt{sm\_121a}) \\
+Robot / Parts & UR12e + Robotiq 2F-140, 204 ISO fasteners & Physical UR12e + 2F-140, \textbf{3D-printed parts} \\
+Model Ceiling & $\le 107.4\text{ GB}$ single public ungated HF repo & Offline local \texttt{/weights} (\texttt{HF\_HUB\_OFFLINE=1}) \\
+Compute Budget & $60\text{ s}$ \texttt{/act} per $60\text{ s}$ rep ($500\text{ ms}$ / 10-step chunk) & Smooth 20 Hz real-time control (bandwidth-bound!) \\
+Cooldown & 60 min shared per team (failures burn slot) & Live stage trials (top 3 sim teams only) \\
+\bottomrule
+\end{tabularx}
+\caption{Dual-hardware envelope: generous sim bandwidth vs.\ bandwidth-bound Sunday real-arm deployment.}
+\end{table}
+
+% ==============================================================================
+\section{System Architecture Overview}
+% ==============================================================================
+
+\begin{figure}[h]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.65cm and 0.65cm,
+  box/.style={rectangle, rounded corners=4pt, draw=accent, fill=softbg, thick, text width=3.55cm, align=center, font=\footnotesize, minimum height=1.15cm},
+  widebox/.style={rectangle, rounded corners=4pt, draw=accent, fill=accent!8, thick, text width=12.2cm, align=center, font=\footnotesize, minimum height=1.0cm},
+  arrow/.style={-{Stealth[length=2.4mm]}, thick, color=slate}
+]
+  \node[box] (starter) {\textbf{Starter Tele-Op}\\LeRobot v3 demos\\(audit + grasp-safe trim)};
+  \node[box, right=of starter] (simgen) {\textbf{Project Sim Factory}\\204 fasteners + 3 rooms\\+ 25--30\% recovery};
+  \node[box, right=of simgen] (flux) {\textbf{BFL FLUX S2R}\\Frame-0 \texttt{flux-2-klein}\\bit-exact fg mask + 3D-print};
+
+  \node[widebox, below=0.85cm of simgen] (train) {\textbf{Modal H100/H200 Trainer (Preemption-Safe, \texttt{HF\_HUB\_OFFLINE=1})}\\
+    $\pi_{0.5}$ Flow-Matching + $I_{\text{goal}}$ 4th View + VLM LoRA ($r=16$, vision frozen) + RTC ($\delta_{\max}=10$) + Proprio Dropout ($p=0.2$)};
+
+  \node[box, below left=0.85cm and -0.4cm of train, text width=5.6cm] (eval) {\textbf{Live Parallel Modal L40S Eval Fleet}\\
+    Commit every 1--2k steps $\to$ \texttt{.spawn()} 24 reps (2 pub + 4 OOD hidden)\\
+    Exact V7 score $\cdot$ OOD overfit kill-switch $\cdot$ Failure histogram};
+  \node[box, below right=0.85cm and -0.4cm of train, text width=5.6cm] (infer) {\textbf{Offline \texttt{/act} Runtime (RTX PRO 6000 \& GB10)}\\
+    Goal-Diff Supervisor + $\pi_{0.5}$ Chunk Inference\\
+    RTC Cosine Blend + UR12e/2F-140 SafetyFilter + Offline Gate};
+
+  \draw[arrow] (starter) -- (train);
+  \draw[arrow] (simgen) -- (train);
+  \draw[arrow] (flux) -- (train);
+  \draw[arrow] (train) -- node[left, font=\scriptsize, color=slate]{\texttt{ckpt\_vol.commit()}} (eval);
+  \draw[arrow] (eval) to[bend left=18] node[above, font=\scriptsize, color=warn]{harvested failure modes} (simgen);
+  \draw[arrow] (eval) -- node[above, font=\scriptsize, color=ok]{$\ge +3\text{ pts}$ \& $<60\text{s}$} (infer);
+\end{tikzpicture}%
+}
+\caption{Closed-loop Reality Check architecture connecting synthetic data, Modal live-split training/eval, and offline deployment.}
+\end{figure}
+
+% ==============================================================================
+\section{Deep Model Design: Dual-Path Goal Conditioning \& Anti-Forgetting}
+% ==============================================================================
+
+\subsection{Why $\pi_{0.5}$ Is Our Primary Anchor (With Track-B Hedge)}
+\begin{itemize}
+  \item \textbf{Track A (Primary Anchor): \texttt{lerobot/pi05\_base}} ($\sim 3.3\text{B}$: PaliGemma-3B VLM + 300M flow-matching action expert). Strongest open-world semantic grounding for unseen hidden instructions, native Training-Time RTC (\texttt{--policy.rtc\_training\_max\_delay=10}), zero exotic wheel dependencies inside \texttt{rc-policy-v13}, and runs smoothly on \textbf{both} RTX PRO 6000 (sim) and Dell GB10 (Sunday real arm: 5-step flow + \texttt{torch.compile} + RTC hits 20 Hz in BF16).
+  \item \textbf{Track B (Parallel High-Upside Hedge):} \texttt{black-forest-labs/flux-3-action-droid} (7B DiT, native 3-camera WAM with 1-step distilled \texttt{variants/sd-fp8r}) \emph{if and only if} \texttt{natten>=0.21.6} is pre-installed in \texttt{rc-policy-v13} and base encoders are bundled into our single offline HF repo; otherwise \texttt{nvidia/GR00T-N1.7-3B} (\texttt{--policy.type=groot}).
+  \item \textbf{Smoke Baseline (Hour 1):} Starter \texttt{lerobot/smolvla\_base} (450M) submitted first solely to verify \texttt{manifest.json}, \texttt{/weights} offline load, and \texttt{/act} schema before burning heavy compute.
+\end{itemize}
+
+\subsection{Dual-Path Goal-Image Conditioning ($I_{\text{goal}}$)}
+Most vanilla LeRobot scripts drop $I_{\text{goal}}$, forcing the policy to guess unseen layouts from text alone. We exploit $I_{\text{goal}}$ at two complementary timescales:
+\begin{enumerate}
+  \item \textbf{Fast Path (20 Hz, End-to-End):} Pass $I_{\text{goal}}$ directly as a 4th camera image feature (\texttt{observation.images.goal}) alongside \texttt{wrist}, \texttt{left}, and \texttt{right}, anchored with the structured prompt prefix \texttt{"Match goal image: <instruction>"}. During training, if $I_{\text{goal}}$ is episode-matched, we apply the \emph{exact same} room/background relighting seed to $I_{\text{goal}}$ and live frames so background textures never create spurious visual differences.
+  \item \textbf{Slow Path (0.5--1 Hz, Optional Offline Supervisor on RTX PRO 6000):} Compute a lightweight visual-diff / local VLM (\texttt{Qwen3-VL-2B/4B} Q4, $\sim 1.5\text{--}2.8\text{ GB}$ VRAM) comparison between $(I^{\text{left}}_t, I^{\text{right}}_t)$ and $I_{\text{goal}}$ at $t=0$ and after each gripper-open event to identify: (a) which fastener remains unseated, (b) which target hole/hex pocket is still empty, and (c) whether the arm is stalled or holding an empty gripper. On stall or empty grasp, the supervisor issues a bounded recovery sub-prompt (\texttt{"retract, open gripper, re-grasp the missed fastener"}).
+\end{enumerate}
+
+\subsection{Anti-Forgetting Fine-Tuning \& Action Representation}
+To preserve open-vocabulary generalization while achieving millimeter-level fastener seating:
+\begin{itemize}
+  \item \textbf{Selective Parameter Adaptation:} Freeze the vision encoder (\texttt{vision\_lr=0}), apply LoRA ($r=16, \alpha=32$) to the VLM language trunk, and train the flow-matching action expert + state projections in full ($\text{lr} \in [2.5\times 10^{-5}, 1\times 10^{-4}]$, \texttt{bfloat16}, cosine decay, gradient checkpointing).
+  \item \textbf{Chunk-Relative Joint Targets + Absolute Gripper:} Predict chunk-relative joint deltas $\Delta q_{t+k} = q_{t+k} - q_t$ for joints $1\dots 6$ while keeping the Robotiq 2F-140 gripper channel absolute (\texttt{delta\_absolute\_dims=[-1]}). This eliminates compounding step-delta drift and homing-offset fragility.
+  \item \textbf{Quantile Action Normalization ($q_{01}/q_{99}$):} Normalize each action dimension via 1st/99th percentiles to $[-1,1]$ so rare high-speed transit spikes never compress the resolution of delicate 2--5 mm insertion micro-adjustments.
+  \item \textbf{Contact-Phase \& Recovery Loss Upweighting:} Weight per-frame flow-matching loss by $w_t \in [0.1, 4.0]$ (mean-normalized to $1.0$): suppress dead tele-op hesitation frames ($w_t=0.2$), keep nominal transit at $1.0$, and upweight pre-grasp/insertion contact windows ($\pm 8$ frames around gripper transitions) and recovery frames ($w_t \in [2.0, 3.5]$).
+\end{itemize}
+
+% ==============================================================================
+\section{Sim-to-Real Generalization \& Synthetic Data Factory}
+% ==============================================================================
+
+Every evaluation episode randomizes 6 axes: \textbf{part positions, materials, lighting, room (3 scenes), fixture pose, and camera poses}. We immunize the policy across all 6 axes simultaneously:
+
+\subsection{Project Sim Fastener \& Room Factory (\texttt{projectsim/simready-hardware})}
+\begin{itemize}
+  \item \textbf{Deterministic 80/20 Train vs.\ OOD-Hidden Split:} Parse \texttt{catalog.json} (204 fasteners: ISO 4017 bolts, ISO 4032 hex nuts, ISO 7089 / DIN 125-A washers across M10--M52 $\times$ 4 materials: \texttt{nylon}, \texttt{stainless\_steel}, \texttt{brass}, \texttt{aluminum}). Hold out 20\% of size/material pairs (explicitly including challenging small M10--M16 nuts and flat washers) strictly for our 4 local OOD hidden-task eval proxies.
+  \item \textbf{Mandatory USD Physics Variant Activation:} Both \texttt{PhysX} and \texttt{MuJoCo} physics variant sets are \textbf{OFF by default} on every root prim in \texttt{simready-hardware}. Our loader enforces variant activation on every spawn and verifies non-empty colliders before recording.
+  \item \textbf{All 3 Official Rooms + Diverse Instructions:} Spawn tasks across \texttt{workshop.usda}, \texttt{CarpetedOfficeFurnished.usdc}, and \texttt{IndustrialBayWalkaround.usdc}. Generate 15+ natural-language instruction templates per fastener/material/slot tuple (plus Prolific paraphrases) and store the final successful frame as $I_{\text{goal}}$.
+\end{itemize}
+
+\subsection{25--30\% Perturbed-Reset Recovery \& Hex-Pocket Seating Data}
+Policies rarely fail on wide-open transit; they freeze after missing a grasp by 8 mm or jamming a hex nut $15^\circ$ off-axis. We mix \textbf{25--30\%} synthetic recovery trajectories (never $>45\%$ to avoid spurious retract loops):
+\begin{itemize}
+  \item \textbf{Perturbation Modes:} Pre-grasp XY offset ($\pm 5\text{--}20\text{ mm}$), Z height error ($\pm 5\text{--}12\text{ mm}$), hex-nut yaw misalignment ($\pm 10\text{--}30^\circ$), premature gripper closure, and flat M10--M18 washer fingertip slip on the 140 mm Robotiq jaws.
+  \item \textbf{Corrective Sequence:} Minimum-jerk \texttt{RETRACT $\to$ OPEN\_GRIPPER $\to$ REALIGN $\to$ DESCEND $\to$ REGRASP}, plus a gentle small-radius spiral search ($r=2\text{--}4\text{ mm}$) when seating hex nuts into hex pockets.
+\end{itemize}
+
+\subsection{Defeating Causal Confusion \& The Sim-to-Real Visual Gap}
+\begin{enumerate}
+  \item \textbf{Proprioception Dropout ($p=0.20$) + Episode Bias ($\pm 0.015\text{ rad}$):} Randomly zero-mask $q_t$ during training so the policy \emph{must} servo visually from $I^{\text{wrist}}_t$ and $I_{\text{goal}}$ rather than memorizing fixed fixture coordinates.
+  \item \textbf{Episode-Consistent Camera Extrinsic Jitter:} Apply a \emph{static per-episode} planar homography shift to \texttt{left}/\texttt{right} ($\pm 4\text{ cm}, \pm 3.5^\circ$) and tighter wrist jitter ($\pm 1\text{ cm}, \pm 2^\circ$) directly in the dataloader (works even on already-recorded tele-op data!).
+  \item \textbf{Control Latency Simulation:} Inject 1--3 step causal FIFO delay + actuator low-pass lag matching real RTX PRO 6000 / GB10 inference timing.
+  \item \textbf{Zero-Flicker BFL \texttt{flux-2-klein} Visual S2R + Matte 3D-Print Appearance:} Relight frame 0 of static cameras once per episode ($\sim\$0.014$/img $\approx \$21$ for 1,500 episodes) via \texttt{https://api.bfl.ai/v1} (polling dynamic \texttt{polling\_url}), then composite \textbf{bit-exact robot + fastener foreground masks} with outward-only feathering ($\max |\Delta I_{\text{fg}}| = 0$). Augment fastener shading toward \textbf{matte PLA/PETG 3D-printed plastic} + harsh overhead glare for Sunday's physical arm.
+\end{enumerate}
+
+% ==============================================================================
+\section{Modal Live-Split Training, Parallel Eval \& Submission Gate}
+% ==============================================================================
+
+\subsection{Decoupled Live Train $\leftrightarrow$ Async Parallel Eval}
+Instead of blind overnight training, we split training and simulation testing live across shared \textbf{Modal Volumes v2} (\texttt{/vol/hf}, \texttt{/vol/datasets}, \texttt{/vol/checkpoints}):
+\begin{enumerate}
+  \item \textbf{One-Time CPU Pre-Cache (\texttt{precache\_all}):} Download \texttt{lerobot/pi05\_base}, \texttt{lerobot/smolvla\_base}, \texttt{projectsim/simready-hardware}, and the starter dataset once on a cheap CPU container into \texttt{/vol/hf}. All GPU containers run with \texttt{HF\_HUB\_OFFLINE=1} and \texttt{HF\_DATASETS\_OFFLINE=1}, eliminating parallel HF HTTP 429 stalls.
+  \item \textbf{Preemption-Safe GPU Training (\texttt{gpu="H100"} $\to$ free auto-H200):} Launch via \texttt{modal run --detach} with \texttt{timeout=43200}, \texttt{Retries(max\_retries=4)}, \texttt{SIGINT}/\texttt{SIGTERM} handler calling \texttt{ckpt\_vol.commit()}, and automatic \texttt{--resume=true} detection.
+  \item \textbf{Live Async Eval Fan-Out (\texttt{gpu="L40S"}):} Every 1,000--2,000 steps, a watcher commits \texttt{ckpt\_vol} and non-blockingly calls \texttt{eval\_checkpoint\_fanout.spawn(...)}, which runs \texttt{eval\_single\_rep.starmap()} across 24 repetitions ($2$ public + $4$ held-out OOD proxies $\times 4$ reps) in $\sim 2\text{--}3$ minutes after calling \texttt{ckpt\_vol.reload()}.
+  \item \textbf{Automated Control Signals:}
+    \begin{itemize}
+      \item \textbf{OOD Overfit Kill-Switch:} Stop training immediately if $\bar{S}_{\text{hid}}$ drops $\ge 8\text{ pts}$ while $\bar{S}_{\text{pub}}$ rises, or after 3 stale eval waves.
+      \item \textbf{Failure Harvesting:} Dump top failure modes (\texttt{grasp\_slip}, \texttt{approach\_miss}, \texttt{hex\_jam}, \texttt{wrong\_slot}) to trigger targeted recovery synthesis.
+      \item \textbf{60-Minute Cooldown Gate:} Only promote to the official leaderboard when: (i) $S_{\text{total}} \ge S_{\text{champ}} + 3.0\text{ pts}$, (ii) $\max t_{\text{/act}} \le 60\text{ s}$, (iii) \texttt{verify\_offline\_weights} returns 0 errors (no LFS stubs, no external Hub pointers, $\le 107.4\text{ GB}$).
+    \end{itemize}
+\end{enumerate}
+
+% ==============================================================================
+\section{Deployment Safety (RTX PRO 6000 Sim \& Dell GB10 Real Arm)}
+% ==============================================================================
+
+Every \texttt{/act} call executes inside a deterministic safety envelope:
+\begin{itemize}
+  \item \textbf{RTC Cosine Cross-Fading:} Execute $s=8$ actions per 16-step chunk with latency index shift $d = \lceil t_{\text{inf}} \cdot f_c \rceil$ and 3-step cosine blending across chunk boundaries to prevent jerky UR12e torque spikes.
+  \item \textbf{UR12e / Robotiq 2F-140 \texttt{SafetyFilter}:} Quarantines any \texttt{NaN}/\texttt{Inf} to safe hold, clamps joint velocity ($\le 0.15\text{ rad/step}$ at $20\text{ Hz}$) and acceleration ($\le 0.08\text{ rad/step}^2$), and bounds gripper commands strictly to $[0,1]$.
+  \item \textbf{Dual Hardware Profiles:} On RTX PRO 6000 (sim), run full 10-step flow (+ optional async goal-diff VLM) well inside $500\text{ ms}$/chunk. On Sunday's Dell GB10 (\texttt{273 GB/s}, ARM64 \texttt{sm\_121a}), set \texttt{TRITON\_PTXAS\_PATH=/usr/local/cuda/bin/ptxas}, keep the continuous action expert in \textbf{BF16} (never NVFP4), drop denoising steps $K: 10 \to 5$, and enable \texttt{torch.compile(mode="reduce-overhead")}.
+\end{itemize}
+
+% ==============================================================================
+\section{5-Agent Parallel Build Decomposition (\texttt{training\_stack/})}
+% ==============================================================================
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\textbf{Agent} & \textbf{Module} & \textbf{Executable Deliverable} \\
+\midrule
+01 & \texttt{training\_stack/train/} & Goal-conditioned $\pi_{0.5}$ / SmolVLA / GR00T N1.7 training recipe, $q_{01}/q_{99}$ normalizer, contact loss weighting, proprio dropout + camera-jitter dataloader, single-repo offline packer. \\
+02 & \texttt{training\_stack/sim\_data/} & Live \texttt{projectsim/simready-hardware} \texttt{catalog.json} loader, 80/20 train/OOD split, USD \texttt{PhysX}/\texttt{MuJoCo} variant activator, diverse instruction generator, 25--30\% recovery + hex-spiral generator. \\
+03 & \texttt{training\_stack/goal\_policy/} & Dual-path \texttt{GoalConditionedPolicyServer} for \texttt{rc-policy-v13} \& GB10: 4-camera input adapter, visual-diff + offline VLM subgoal/stall supervisor, RTC cosine blender, UR12e safety filter. \\
+04 & \texttt{training\_stack/modal\_runner/} & Production Modal 1.0 live-split app (\texttt{precache\_all}, preemption-safe \texttt{H100/H200} trainer with background checkpoint watcher, 24-worker \texttt{L40S} parallel eval, V7 leaderboard, HF uploader). \\
+05 & \texttt{training\_stack/visual\_aug/} & BFL \texttt{flux-2-klein} frame-0 relighting pipeline (dynamic \texttt{polling\_url}), bit-exact outward-feathered foreground masker, $I_{\text{goal}}$-consistent episode seed lock, matte 3D-print plastic DR. \\
+\bottomrule
+\end{tabularx}
+\caption{Five strictly disjoint workstreams spawned in parallel worktrees and merged cleanly onto \texttt{main}.}
+\end{table}
+
+\section{Immediate Plug-In Checklist Upon Starter Repo Arrival}
+\begin{enumerate}
+  \item Copy starter \texttt{manifest.json} schema \& exact camera/state keys into \texttt{training\_stack/goal\_policy/}.
+  \item Check \texttt{rc-policy-v13} installed packages (verify \texttt{lerobot} version and whether \texttt{natten>=0.21.6} exists).
+  \item Run \texttt{modal run training\_stack/modal\_runner/modal\_live\_app.py::precache\_all} with starter dataset ID.
+  \item Wire starter simulator step call into \texttt{eval\_single\_rep} and launch \texttt{train\_pi05\_live} with live 24-rep OOD eval!
+\end{enumerate}
+
+\end{document}
